@@ -1,0 +1,7 @@
+build/
+.idea/
+*.apk
+*.idsig
+
+tools/__pycache__/
+*.pyc
