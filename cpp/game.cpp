@@ -298,13 +298,18 @@ void Game::tap() {
 
 void Game::setButtons(int mask) { buttons_ = mask; }
 
+void Game::setRenderSize(int w, int h) {
+    renderW_ = w;
+    renderH_ = h;
+}
+
 void Game::debugTeleport(float x, float y) {
     player_.x = x;
     player_.y = y;
     player_.vx = player_.vy = 0;
     grounded_ = false;
-    cameraX_ = clampf(x + player_.w * 0.5f - kWidth * 0.5f, 0,
-                      kCols * kTile - kWidth);
+    cameraX_ = clampf(x + player_.w * 0.5f - renderW_ * 0.5f, 0,
+                      kCols * kTile - renderW_);
 }
 
 void Game::respawn() {
@@ -313,7 +318,7 @@ void Game::respawn() {
     player_.vx = player_.vy = 0;
     invulnT_ = 1.4f;
     hurtLockT_ = 0;
-    cameraX_ = clampf(player_.x - kWidth * 0.5f, 0, kCols * kTile - kWidth);
+    cameraX_ = clampf(player_.x - renderW_ * 0.5f, 0, kCols * kTile - renderW_);
 }
 
 void Game::die() {
@@ -466,7 +471,7 @@ void Game::updatePlayer(float dt) {
     else animT_ = 0;
 
     // Fell into a pit.
-    if (player_.y > kHeight + 80) die();
+    if (player_.y > renderH_ + 80) die();
 
     // Checkpoint flag at tile 90.
     if (!checkpointDone_ && player_.x > checkpointX_) {
@@ -630,10 +635,10 @@ void Game::update(float dtSeconds) {
             }
         }
 
-        float target = player_.x + player_.w * 0.5f - kWidth * 0.5f +
+        float target = player_.x + player_.w * 0.5f - renderW_ * 0.5f +
                        facing_ * 36.0f;
         cameraX_ += (target - cameraX_) * std::min(1.0f, dt * 7.0f);
-        cameraX_ = clampf(cameraX_, 0, kCols * kTile - kWidth);
+        cameraX_ = clampf(cameraX_, 0, kCols * kTile - renderW_);
     } else if (state_ == State::Win) {
         winT_ += dt;
         updateEnemies(dt);
@@ -796,7 +801,7 @@ void Game::drawBackground(uint32_t *p, int w, int h) const {
 }
 
 void Game::render(uint32_t *pixels, int width, int height) {
-    if (pixels == nullptr || width < kWidth || height < kHeight) return;
+    if (pixels == nullptr || width <= 0 || height <= 0) return;
     drawSky(pixels, width, height);
     drawBackground(pixels, width, height);
     float cam = cameraX_;
@@ -925,7 +930,7 @@ void Game::render(uint32_t *pixels, int width, int height) {
         {
             float cx = player_.x + player_.w * 0.5f;
             float surfY = -1;
-            for (float py = player_.y + player_.h; py < kHeight + 40; py += 6) {
+            for (float py = player_.y + player_.h; py < renderH_ + 40; py += 6) {
                 if (solidAt(cx, py) || oneWayAt(cx, py)) {
                     surfY = std::floor(py / kTile) * kTile;
                     break;

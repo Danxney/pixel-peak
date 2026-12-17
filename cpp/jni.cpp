@@ -46,15 +46,21 @@ Java_com_example_pixelpeak_GameView_nativeUpdate(JNIEnv *, jobject, jfloat dt) {
 }
 
 JNIEXPORT void JNICALL
-Java_com_example_pixelpeak_GameView_nativeRender(JNIEnv *env, jobject, jintArray pixels) {
+Java_com_example_pixelpeak_GameView_nativeRender(JNIEnv *env, jobject, jintArray pixels,
+                                                 jint width, jint height) {
     if (pixels == nullptr) return;
-    if (env->GetArrayLength(pixels) < pixelpeak::kWidth * pixelpeak::kHeight) return;
+    if (env->GetArrayLength(pixels) < width * height) return;
     jint *data = env->GetIntArrayElements(pixels, nullptr);
     if (data != nullptr) {
-        game().render(reinterpret_cast<uint32_t *>(data),
-                      pixelpeak::kWidth, pixelpeak::kHeight);
+        game().render(reinterpret_cast<uint32_t *>(data), width, height);
         env->ReleaseIntArrayElements(pixels, data, JNI_COMMIT);
     }
+}
+
+JNIEXPORT void JNICALL
+Java_com_example_pixelpeak_GameView_nativeSetRenderSize(JNIEnv *, jobject,
+                                                        jint w, jint h) {
+    game().setRenderSize(w, h);
 }
 
 JNIEXPORT void JNICALL

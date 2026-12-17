@@ -15,8 +15,6 @@
 
 namespace pixelpeak {
 
-constexpr int kWidth = 960;    // virtual landscape resolution
-constexpr int kHeight = 540;
 constexpr int kTile = 36;      // on-screen tile size (18px source x2)
 constexpr int kCols = 180;     // level width in tiles
 constexpr int kRows = 15;      // level height in tiles (540 / 36)
@@ -154,6 +152,7 @@ public:
 
     void reset();                  // back to menu, level rebuilt
     void startGame();              // reset run state, enter Playing
+    void setRenderSize(int w, int h);  // called when the surface size changes
     void setButtons(int mask);     // kBtn* bits from touch buttons
     void tap();                    // menu -> start, end screens -> menu
     void update(float dtSeconds);
@@ -225,6 +224,8 @@ private:
     State state_ = State::Menu;
     float time_ = 0;
     float cameraX_ = 0;
+    int renderW_ = 960;   // current surface width in pixels
+    int renderH_ = 540;   // current surface height in pixels
 
     Body player_;
     bool grounded_ = false;

@@ -8,7 +8,6 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
-import android.graphics.RectF;
 import android.media.AudioAttributes;
 import android.media.MediaPlayer;
 import android.media.SoundPool;
@@ -26,11 +25,13 @@ import java.util.Map;
  * Thin Android shell around the C++ engine (libpixelpeak.so).
  *
  * The render thread steps the native simulation, lets C++ draw the
- * textured world into an int[] framebuffer, blits it letterboxed to
- * the surface, then draws HUD text and the touch buttons with Canvas
- * in virtual 960x540 coordinates. Multi-touch is tracked per pointer
- * and forwarded to C++ as a button bitmask (left/right/jump), so the
- * player can run and jump at the same time.
+ * textured world directly into an int[] framebuffer sized to the
+ * surface, then blits it full-screen to the canvas. HUD text and the
+ * touch buttons are drawn with Canvas in actual screen pixels, so the
+ * game fills the phone's display at whatever resolution it has.
+ *
+ * Multi-touch is tracked per pointer and forwarded to C++ as a button
+ * bitmask (left/right/jump), so the player can run and jump at the same time.
  *
  * Audio: menu music ("Pixelland" by Kevin MacLeod, CC BY 3.0) loops
  * while the engine is in the menu state and pauses during play.
@@ -41,10 +42,6 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback {
     static {
         System.loadLibrary("pixelpeak");
     }
-
-    // Virtual playfield - must match kWidth/kHeight in cpp/game.h.
-    private static final int VIRTUAL_W = 960;
-    private static final int VIRTUAL_H = 540;
 
     // Must match enum pixelpeak::State in cpp/game.h.
     private static final int STATE_MENU = 0;
@@ -69,29 +66,31 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback {
     private static final int BTN_RIGHT = 2;
     private static final int BTN_JUMP = 4;
 
-    // Touch button layout in virtual coordinates.
-    private static final float LEFT_CX = 88, LEFT_CY = 458, LEFT_R = 54;
-    private static final float RIGHT_CX = 202, RIGHT_CY = 458, RIGHT_R = 54;
-    private static final float JUMP_CX = 868, JUMP_CY = 452, JUMP_R = 62;
+    // Button layout as fractions of screen size (set once surface size is known).
+    private float leftCx, leftCy, leftR;
+    private float rightCx, rightCy, rightR;
+    private float jumpCx, jumpCy, jumpR;
 
     // Implemented in cpp/jni.cpp -> lib/arm64-v8a/libpixelpeak.so
     private native void nativeReset();
     private native void nativeUpdate(float dtSeconds);
-    private native void nativeRender(int[] pixels);
+    private native void nativeRender(int[] pixels, int width, int height);
     private native void nativeButtons(int mask);
     private native void nativeTap();
     private native void nativeLoadTiles(int[] pixels, int w, int h);
     private native void nativeLoadChars(int[] pixels, int w, int h);
     private native void nativeLoadBg(int[] pixels, int w, int h);
+    private native void nativeSetRenderSize(int w, int h);
     private native int nativeScore();
     private native int nativeCoins();
     private native int nativeLives();
     private native int nativeState();
     private native int nativePollSound();
 
-    private final int[] pixels = new int[VIRTUAL_W * VIRTUAL_H];
-    private final Bitmap bitmap =
-            Bitmap.createBitmap(VIRTUAL_W, VIRTUAL_H, Bitmap.Config.ARGB_8888);
+    // Current surface size in pixels (0 until surfaceChanged fires).
+    private int surfaceW = 960, surfaceH = 540;
+    private int[] pixels;
+    private Bitmap bitmap;
     private final Paint hudPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint buttonPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
@@ -224,6 +223,26 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback {
         if (id != 0) sp.play(id, 0.7f, 0.7f, 1, 0, 1.0f);
     }
 
+    /** (Re)creates the render buffer to match the surface size. */
+    private void setSurfaceSize(int w, int h) {
+        if (w <= 0 || h <= 0) return;
+        surfaceW = w;
+        surfaceH = h;
+        pixels = new int[w * h];
+        bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        nativeSetRenderSize(w, h);
+
+        // Recompute touch-button layout for the new size.
+        float r = Math.min(w, h) * 0.062f;
+        leftCx = w * 0.09f;   leftCy = h * 0.865f; leftR = r;
+        rightCx = w * 0.215f; rightCy = h * 0.865f; rightR = r;
+        jumpCx = w * 0.905f;  jumpCy = h * 0.85f;  jumpR = r * 1.05f;
+    }
+
+    private void updateButtonLayout() {
+        if (surfaceW > 0 && surfaceH > 0) setSurfaceSize(surfaceW, surfaceH);
+    }
+
     @Override public void surfaceCreated(SurfaceHolder holder) {
         running = true;
         thread = new Thread(new Runnable() {
@@ -235,7 +254,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback {
 
     @Override public void surfaceChanged(SurfaceHolder holder, int format,
                                          int width, int height) {
-        // Letterboxing is recomputed every frame from the canvas size.
+        setSurfaceSize(width, height);
     }
 
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
@@ -286,14 +305,19 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback {
             if (state == STATE_PLAYING) newHighScore = false;
             lastState = state;
 
-            nativeRender(pixels);
-            bitmap.setPixels(pixels, 0, VIRTUAL_W, 0, 0, VIRTUAL_W, VIRTUAL_H);
+            // Wait until we have a real surface size before rendering.
+            if (surfaceW <= 0 || surfaceH <= 0 || pixels == null) continue;
+
+            nativeRender(pixels, surfaceW, surfaceH);
+            bitmap.setPixels(pixels, 0, surfaceW, 0, 0, surfaceW, surfaceH);
 
             Canvas canvas = null;
             try {
                 canvas = getHolder().lockCanvas();
                 if (canvas == null) continue;
                 canvas.drawColor(Color.BLACK);
+                // Blit the engine frame full-screen (no letterboxing).
+                canvas.drawBitmap(bitmap, 0, 0, null);
                 drawFrame(canvas, state, score, coins, lives);
             } catch (Exception e) {
                 if (!running) break;
@@ -308,19 +332,8 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback {
         }
     }
 
-    /** Blits the engine frame, then draws HUD/buttons in virtual coords. */
+    /** Draws HUD text and touch buttons in actual screen pixels. */
     private void drawFrame(Canvas canvas, int state, int score, int coins, int lives) {
-        int vw = canvas.getWidth();
-        int vh = canvas.getHeight();
-        float scale = Math.min(vw / (float) VIRTUAL_W, vh / (float) VIRTUAL_H);
-        float ox = (vw - VIRTUAL_W * scale) / 2f;
-        float oy = (vh - VIRTUAL_H * scale) / 2f;
-        RectF dst = new RectF(ox, oy, ox + VIRTUAL_W * scale, oy + VIRTUAL_H * scale);
-        canvas.drawBitmap(bitmap, null, dst, null);
-
-        canvas.save();
-        canvas.translate(ox, oy);
-        canvas.scale(scale, scale);
         if (state == STATE_PLAYING || state == STATE_GAME_OVER || state == STATE_WIN) {
             drawHud(canvas, state, score, coins, lives);
         }
@@ -328,43 +341,54 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback {
         if (state == STATE_PLAYING) drawButtons(canvas);
         if (state == STATE_GAME_OVER) drawEndPanel(canvas, score, false);
         if (state == STATE_WIN) drawEndPanel(canvas, score, true);
-        canvas.restore();
+    }
+
+    // UI scale relative to a 540px-tall reference, so text stays readable
+    // on anything from small phones to tablets.
+    private float uiScale() {
+        return surfaceH / 540.0f;
     }
 
     private void drawTextShadowed(Canvas canvas, String text, float x, float y,
                                   float size, int color) {
-        hudPaint.setTextSize(size);
+        float s = uiScale();
+        hudPaint.setTextSize(size * s);
         hudPaint.setColor(Color.rgb(24, 48, 38));
         hudPaint.setAlpha(220);
-        canvas.drawText(text, x + 3, y + 3, hudPaint);
+        canvas.drawText(text, x + 3 * s, y + 3 * s, hudPaint);
         hudPaint.setColor(color);
         hudPaint.setAlpha(255);
         canvas.drawText(text, x, y, hudPaint);
     }
 
     private void drawHud(Canvas canvas, int state, int score, int coins, int lives) {
+        float s = uiScale();
+        float pad = 26 * s;
         hudPaint.setTextAlign(Paint.Align.LEFT);
-        drawTextShadowed(canvas, "SCORE " + score, 26, 44, 34, Color.WHITE);
+        drawTextShadowed(canvas, "SCORE " + score, pad, pad * 1.7f, 34, Color.WHITE);
+
         // Coin icon + counter.
         buttonPaint.setStyle(Paint.Style.FILL);
         buttonPaint.setColor(Color.rgb(255, 196, 40));
         buttonPaint.setAlpha(255);
-        canvas.drawCircle(38, 78, 11, buttonPaint);
+        float cx = pad, cy = pad * 2.9f, r = 11 * s;
+        canvas.drawCircle(cx, cy, r, buttonPaint);
         buttonPaint.setColor(Color.rgb(214, 144, 20));
-        canvas.drawCircle(38, 78, 6, buttonPaint);
+        canvas.drawCircle(cx, cy, r * 0.55f, buttonPaint);
         hudPaint.setTextAlign(Paint.Align.LEFT);
-        drawTextShadowed(canvas, "x " + coins, 56, 90, 30, Color.WHITE);
+        drawTextShadowed(canvas, "x " + coins, pad + r * 2.2f, cy + r * 0.45f, 30, Color.WHITE);
         hudPaint.setTextAlign(Paint.Align.CENTER);
 
         // Lives as little hearts, top right.
         for (int i = 0; i < Math.max(0, lives); i++) {
-            drawHeart(canvas, VIRTUAL_W - 44 - i * 42, 40, 15,
+            drawHeart(canvas, surfaceW - pad - i * 42 * s, pad * 1.7f, 15 * s,
                     Color.rgb(255, 92, 120));
         }
+
         if (state == STATE_PLAYING) {
             hudPaint.setAlpha(200);
             drawTextShadowed(canvas, "LEFT / RIGHT TO RUN - JUMP TO HOP, STOMP BADDIES",
-                    VIRTUAL_W / 2f, VIRTUAL_H - 14, 19, Color.WHITE);
+                    surfaceW / 2f, surfaceH - pad * 0.8f, 19, Color.WHITE);
             hudPaint.setAlpha(255);
         }
     }
@@ -384,99 +408,105 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback {
     }
 
     private void drawMenu(Canvas canvas) {
+        float s = uiScale();
+        float pad = 30 * s;
+        float cx = surfaceW / 2f;
+
         // Soft dark panel behind the title for legibility.
         buttonPaint.setStyle(Paint.Style.FILL);
         buttonPaint.setColor(Color.rgb(20, 40, 34));
         buttonPaint.setAlpha(110);
-        canvas.drawRoundRect(180, 36, 780, 208, 26, 26, buttonPaint);
+        canvas.drawRoundRect(cx - 300 * s, pad * 1.2f, cx + 300 * s, pad * 4.6f, 26 * s, 26 * s, buttonPaint);
         buttonPaint.setAlpha(255);
 
-        drawTextShadowed(canvas, "PIXEL PEAK", VIRTUAL_W / 2f, 118, 86,
-                Color.rgb(126, 255, 170));
-        drawTextShadowed(canvas, "A  TINY  MEADOW  ADVENTURE", VIRTUAL_W / 2f,
-                162, 28, Color.rgb(255, 220, 120));
+        drawTextShadowed(canvas, "PIXEL PEAK", cx, pad * 2.6f, 86, Color.rgb(126, 255, 170));
+        drawTextShadowed(canvas, "A  TINY  MEADOW  ADVENTURE", cx, pad * 3.9f, 28,
+                Color.rgb(255, 220, 120));
 
         float pulse = 0.6f + 0.4f * (float) Math.sin(System.currentTimeMillis() / 300.0);
         hudPaint.setAlpha((int) (255 * pulse));
-        hudPaint.setTextSize(42);
+        hudPaint.setTextSize(42 * s);
         hudPaint.setColor(Color.WHITE);
-        canvas.drawText("TAP TO START", VIRTUAL_W / 2f, 270, hudPaint);
+        canvas.drawText("TAP TO START", cx, pad * 6.6f, hudPaint);
         hudPaint.setAlpha(255);
 
         if (highScore > 0) {
-            drawTextShadowed(canvas, "BEST " + highScore, VIRTUAL_W / 2f, 312,
-                    26, Color.rgb(255, 220, 120));
+            drawTextShadowed(canvas, "BEST " + highScore, cx, pad * 7.6f, 26,
+                    Color.rgb(255, 220, 120));
         }
-        // Credits (tile atlas is CC0, music is CC BY - see ATTRIBUTION.md).
         Paint credit = new Paint(Paint.ANTI_ALIAS_FLAG);
         credit.setTextAlign(Paint.Align.CENTER);
-        credit.setTextSize(19);
+        credit.setTextSize(19 * s);
         credit.setColor(Color.rgb(28, 58, 46));
         credit.setAlpha(230);
         canvas.drawText("Tiles: Kenney Pixel Platformer (CC0)   Music: Pixelland "
                         + "by Kevin MacLeod (CC BY 3.0)",
-                VIRTUAL_W / 2f + 2, VIRTUAL_H - 36, credit);
+                cx + 2 * s, surfaceH - pad * 0.5f, credit);
         credit.setColor(Color.WHITE);
         canvas.drawText("Tiles: Kenney Pixel Platformer (CC0)   Music: Pixelland "
                         + "by Kevin MacLeod (CC BY 3.0)",
-                VIRTUAL_W / 2f, VIRTUAL_H - 38, credit);
+                cx, surfaceH - pad * 0.5f - 2 * s, credit);
     }
 
     private void drawEndPanel(Canvas canvas, int score, boolean won) {
         buttonPaint.setStyle(Paint.Style.FILL);
         buttonPaint.setColor(Color.rgb(16, 28, 24));
         buttonPaint.setAlpha(165);
-        canvas.drawRect(0, 0, VIRTUAL_W, VIRTUAL_H, buttonPaint);
+        canvas.drawRect(0, 0, surfaceW, surfaceH, buttonPaint);
         buttonPaint.setAlpha(255);
 
+        float s = uiScale();
+        float cx = surfaceW / 2f;
+
         drawTextShadowed(canvas, won ? "YOU DID IT!" : "GAME OVER",
-                VIRTUAL_W / 2f, 216, 78,
+                cx, surfaceH * 0.38f, 78,
                 won ? Color.rgb(255, 220, 120) : Color.rgb(255, 140, 140));
-        drawTextShadowed(canvas, "SCORE " + score, VIRTUAL_W / 2f, 282, 42,
+        drawTextShadowed(canvas, "SCORE " + score, cx, surfaceH * 0.50f, 42,
                 Color.WHITE);
         if (newHighScore) {
-            drawTextShadowed(canvas, "NEW BEST!", VIRTUAL_W / 2f, 326, 32,
+            drawTextShadowed(canvas, "NEW BEST!", cx, surfaceH * 0.60f, 32,
                     Color.rgb(126, 255, 170));
         } else if (highScore > 0) {
-            drawTextShadowed(canvas, "BEST " + highScore, VIRTUAL_W / 2f, 326,
+            drawTextShadowed(canvas, "BEST " + highScore, cx, surfaceH * 0.60f,
                     32, Color.rgb(255, 220, 120));
         }
         float pulse = 0.6f + 0.4f * (float) Math.sin(System.currentTimeMillis() / 300.0);
         hudPaint.setAlpha((int) (255 * pulse));
-        hudPaint.setTextSize(36);
+        hudPaint.setTextSize(36 * s);
         hudPaint.setColor(Color.WHITE);
         canvas.drawText(won ? "TAP FOR MENU" : "TAP TO TRY AGAIN",
-                VIRTUAL_W / 2f, 396, hudPaint);
+                cx, surfaceH * 0.72f, hudPaint);
         hudPaint.setAlpha(255);
     }
 
     private void drawButtons(Canvas canvas) {
         int mask = currentMask;
-        drawArrowButton(canvas, LEFT_CX, LEFT_CY, LEFT_R, -1,
-                (mask & BTN_LEFT) != 0);
-        drawArrowButton(canvas, RIGHT_CX, RIGHT_CY, RIGHT_R, 1,
-                (mask & BTN_RIGHT) != 0);
+
+        // Left / right arrows.
+        drawArrowButton(canvas, leftCx, leftCy, leftR, -1, (mask & BTN_LEFT) != 0);
+        drawArrowButton(canvas, rightCx, rightCy, rightR, 1, (mask & BTN_RIGHT) != 0);
 
         // Jump button (orange).
         buttonPaint.setStyle(Paint.Style.FILL);
         buttonPaint.setColor(Color.rgb(255, 140, 60));
         buttonPaint.setAlpha((mask & BTN_JUMP) != 0 ? 255 : 215);
-        float r = JUMP_R * ((mask & BTN_JUMP) != 0 ? 0.92f : 1.0f);
-        canvas.drawCircle(JUMP_CX, JUMP_CY, r, buttonPaint);
+        float r = jumpR * ((mask & BTN_JUMP) != 0 ? 0.92f : 1.0f);
+        canvas.drawCircle(jumpCx, jumpCy, r, buttonPaint);
         buttonPaint.setStyle(Paint.Style.STROKE);
         buttonPaint.setColor(Color.WHITE);
         buttonPaint.setAlpha(200);
-        buttonPaint.setStrokeWidth(4);
-        canvas.drawCircle(JUMP_CX, JUMP_CY, r, buttonPaint);
+        buttonPaint.setStrokeWidth(4 * uiScale());
+        canvas.drawCircle(jumpCx, jumpCy, r, buttonPaint);
         buttonPaint.setStyle(Paint.Style.FILL);
-        hudPaint.setTextSize(30);
+        hudPaint.setTextSize(30 * uiScale());
         hudPaint.setColor(Color.WHITE);
         hudPaint.setAlpha(255);
-        canvas.drawText("JUMP", JUMP_CX, JUMP_CY + 11, hudPaint);
+        canvas.drawText("JUMP", jumpCx, jumpCy + 11 * uiScale(), hudPaint);
     }
 
     private void drawArrowButton(Canvas canvas, float cx, float cy, float r,
                                  int dir, boolean pressed) {
+        float s = uiScale();
         buttonPaint.setStyle(Paint.Style.FILL);
         buttonPaint.setColor(pressed ? Color.rgb(255, 180, 90) : Color.WHITE);
         buttonPaint.setAlpha(pressed ? 200 : 70);
@@ -484,14 +514,14 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback {
         buttonPaint.setStyle(Paint.Style.STROKE);
         buttonPaint.setColor(Color.WHITE);
         buttonPaint.setAlpha(220);
-        buttonPaint.setStrokeWidth(4);
+        buttonPaint.setStrokeWidth(4 * s);
         canvas.drawCircle(cx, cy, r, buttonPaint);
 
         Path p = new Path();
-        float s = r * 0.52f;
-        p.moveTo(cx + dir * s, cy);
-        p.lineTo(cx - dir * s * 0.7f, cy - s * 0.75f);
-        p.lineTo(cx - dir * s * 0.7f, cy + s * 0.75f);
+        float sr = r * 0.52f;
+        p.moveTo(cx + dir * sr, cy);
+        p.lineTo(cx - dir * sr * 0.7f, cy - sr * 0.75f);
+        p.lineTo(cx - dir * sr * 0.7f, cy + sr * 0.75f);
         p.close();
         buttonPaint.setStyle(Paint.Style.FILL);
         buttonPaint.setColor(Color.WHITE);
@@ -503,9 +533,12 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback {
     // ------------------------------------------------------------ input
 
     private int zoneAt(float vx, float vy) {
-        if (Math.hypot(vx - LEFT_CX, vy - LEFT_CY) <= LEFT_R + 14) return BTN_LEFT;
-        if (Math.hypot(vx - RIGHT_CX, vy - RIGHT_CY) <= RIGHT_R + 14) return BTN_RIGHT;
-        if (Math.hypot(vx - JUMP_CX, vy - JUMP_CY) <= JUMP_R + 16) return BTN_JUMP;
+        float slopL = leftR + 14 * uiScale();
+        float slopR = rightR + 14 * uiScale();
+        float slopJ = jumpR + 16 * uiScale();
+        if (Math.hypot(vx - leftCx, vy - leftCy) <= slopL) return BTN_LEFT;
+        if (Math.hypot(vx - rightCx, vy - rightCy) <= slopR) return BTN_RIGHT;
+        if (Math.hypot(vx - jumpCx, vy - jumpCy) <= slopJ) return BTN_JUMP;
         return 0;
     }
 
@@ -517,20 +550,15 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback {
     }
 
     @Override public boolean onTouchEvent(MotionEvent event) {
-        int vw = getWidth();
-        int vh = getHeight();
-        if (vw == 0 || vh == 0) return true;
-        float scale = Math.min(vw / (float) VIRTUAL_W, vh / (float) VIRTUAL_H);
-        float ox = (vw - VIRTUAL_W * scale) / 2f;
-        float oy = (vh - VIRTUAL_H * scale) / 2f;
+        if (surfaceW <= 0 || surfaceH <= 0) return true;
 
         int action = event.getActionMasked();
         int actionIdx = event.getActionIndex();
         switch (action) {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN: {
-                float x = (event.getX(actionIdx) - ox) / scale;
-                float y = (event.getY(actionIdx) - oy) / scale;
+                float x = event.getX(actionIdx);
+                float y = event.getY(actionIdx);
                 int id = event.getPointerId(actionIdx);
                 if (currentState != STATE_PLAYING) {
                     nativeTap();
@@ -543,8 +571,8 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback {
                 for (int i = 0; i < event.getPointerCount(); i++) {
                     int id = event.getPointerId(i);
                     if (!pointerButtons.containsKey(id)) continue;
-                    float x = (event.getX(i) - ox) / scale;
-                    float y = (event.getY(i) - oy) / scale;
+                    float x = event.getX(i);
+                    float y = event.getY(i);
                     pointerButtons.put(id, zoneAt(x, y));
                 }
                 break;
